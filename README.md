@@ -6,7 +6,7 @@ In-place Apple T2 hardware patcher, inspector, and pre-boot verifier for Kali Li
 
 Stock Kali Linux kernels do not include the Apple T2 Security Chip drivers (`t2bce_*` / `apple-bce`), Apple's proprietary Broadcom Wi-Fi/Bluetooth firmware, or the GPU firmware and boot parameters required on Intel T2 Macs (2018-2020).
 
-`t2-kali-linux` patches an existing persistent Kali Linux `ext4` installation on a USB drive in-place via `chroot` from a running T2 Linux host (such as Ubuntu T2) without rebuilding or re-flashing an ISO image. It has zero third-party Python dependencies and uses only the Python standard library.
+`t2-kali-linux` patches an existing persistent Kali Linux `ext4` installation on a USB drive in-place via `chroot` from a running T2 Linux host (such as Ubuntu T2) without rebuilding or re-flashing an ISO image. It is written in pure Bash with zero third-party runtime dependencies.
 
 ### Verified Hardware
 
@@ -18,7 +18,7 @@ Stock Kali Linux kernels do not include the Apple T2 Security Chip drivers (`t2b
 
 ## Features
 
-- **In-place chroot patching:** Mounts the target `ext4` partition safely with automatic cleanup, temporary DNS forwarding, and refusal to operate on the active host root filesystem.
+- **In-place chroot patching:** Mounts the target `ext4` partition safely with automatic `trap`-based cleanup, temporary DNS forwarding, and refusal to operate on the active host root filesystem.
 - **Broadcom Wi-Fi/Bluetooth firmware sync:** Copies proprietary Apple Broadcom firmware from a working T2 Linux host (`/lib/firmware/brcm`) or a `.tar` archive while preserving existing Kali firmware files.
 - **T2 kernel and APT repository setup:** Configures `AdityaGarg8/t2-ubuntu-repo` (defaulting to the `testing` branch for Kali Rolling) and installs `linux-t2`.
 - **Automatic BCE module detection:** Detects whether the installed T2 kernel uses the split `t2bce_dma` / `t2bce_core` / `t2bce_vhci` modules (kernel 7.2+) or the legacy `apple-bce` module, updates `/etc/modules-load.d/t2.conf` and `/etc/initramfs-tools/modules` idempotently, and rebuilds the initramfs.
@@ -31,24 +31,17 @@ Stock Kali Linux kernels do not include the Apple T2 Security Chip drivers (`t2b
 ```text
 t2-kali-linux/
 ├── bin/
-│   └── t2-kali                  Zero-install CLI launcher
-├── src/t2_kali/
-│   ├── __init__.py              Package metadata
-│   ├── __main__.py              `python3 -m t2_kali` entry point
-│   ├── cli.py                   Subcommands: inspect, patch, verify
-│   ├── config.py                Default constants and PatchConfig dataclass
-│   ├── system.py                Subprocess runner, dry-run, and block-device checks
-│   ├── chroot.py                Managed mount, bind-mount, and DNS context manager
-│   ├── firmware.py              Broadcom firmware directory/tar synchronization
-│   ├── kernel.py                T2 APT repo, kernel/package install, and initramfs setup
-│   ├── bootloader.py            GRUB and rEFInd configuration writers
-│   └── verify.py                Offline pre-boot verification checks and report formatter
+│   └── t2-kali                  Zero-install Bash CLI (inspect, patch, verify)
+├── lib/
+│   ├── config.sh                Default constants and version metadata
+│   ├── system.sh                Command runner, dry-run, and block-device checks
+│   ├── chroot.sh                Managed mount, bind-mount, DNS, and trap cleanup
+│   ├── firmware.sh              Broadcom firmware directory/tar synchronization
+│   ├── kernel.sh                T2 APT repo, kernel/package install, and initramfs setup
+│   ├── bootloader.sh            GRUB and rEFInd configuration writers
+│   └── verify.sh                Offline pre-boot verification checks and report formatter
 ├── tests/
-│   ├── test_bootloader.py       Unit tests for GRUB and rEFInd config generation
-│   ├── test_firmware.py         Unit tests for directory and tar firmware sync
-│   ├── test_kernel.py           Unit tests for kernel detection and initramfs merging
-│   └── test_verify.py           Unit tests for verifier and CLI argument parsing
-├── pyproject.toml               Packaging metadata and console script entry point
+│   └── run_tests.sh             Pure-Bash unit and CLI test suite
 └── LICENSE                      MIT License
 ```
 
@@ -56,12 +49,12 @@ t2-kali-linux/
 
 1. **Host environment:** A Linux host with internet access (ideally an already-working T2 Linux install such as Ubuntu T2 so `/lib/firmware/brcm` and `/etc/apt/trusted.gpg.d/t2-ubuntu-repo.gpg` can be reused directly).
 2. **Target USB drive:** A persistent Kali Linux installation with a writable `ext4` root partition (e.g., `/dev/sda1`). Read-only ISO9660 Live USBs cannot be patched in-place.
-3. **Host tools:** Python 3.10+, `mount`, `umount`, `chroot`, `blkid`, `findmnt`, `mountpoint`, and `lsinitramfs` (optional, for initrd inspection).
+3. **Host tools:** Bash 4+, GNU coreutils/findutils/awk, `mount`, `umount`, `chroot`, `blkid`, `findmnt`, `mountpoint`, `tar`, `curl`, `gpg`, and `lsinitramfs` (optional, for initrd inspection).
 4. **Secure Boot:** Disabled in macOS Startup Security Utility (`No Security` + `Allow booting from external or removable media`).
 
 ## Installation
 
-You can run directly from a clone with zero installation:
+Run directly from a clone with zero installation:
 
 ```bash
 git clone https://github.com/FranklineMisango/t2-kali-linux.git
@@ -69,10 +62,10 @@ cd t2-kali-linux
 ./bin/t2-kali --help
 ```
 
-Or install the `t2-kali` console script into your environment:
+Optionally, symlink it into `/usr/local/bin`:
 
 ```bash
-pip install -e .
+sudo ln -sf "$(pwd)/bin/t2-kali" /usr/local/bin/t2-kali
 ```
 
 ## Usage
@@ -181,10 +174,10 @@ On T2 Macs, a prior hard/force shutdown can cause macOS to hang on a black scree
 
 ## Development and Testing
 
-Run the unit test suite (requires only Python 3.10+):
+Run the pure-Bash test suite:
 
 ```bash
-PYTHONPATH=src python3 -m unittest discover -s tests -v
+./tests/run_tests.sh
 ```
 
 ## License

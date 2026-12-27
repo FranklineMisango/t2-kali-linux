@@ -1,17 +1,388 @@
-#!/usr/bin/env python3
-"""Zero-install launcher for t2-kali (works directly from a git checkout)."""
+#!/usr/bin/env bash
+# CLI entry point for t2-kali-linux.
 
-from __future__ import annotations
+set -euo pipefail
 
-import sys
-from pathlib import Path
+SCRIPT_DIR="$(cd -- "$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")" && pwd)"
+ROOT_DIR="$(cd -- "${SCRIPT_DIR}/.." && pwd)"
+LIB_DIR="${ROOT_DIR}/lib"
 
-ROOT = Path(__file__).resolve().parent.parent
-SRC = ROOT / "src"
-if str(SRC) not in sys.path:
-    sys.path.insert(0, str(SRC))
+# shellcheck source=../lib/config.sh
+source "${LIB_DIR}/config.sh"
+# shellcheck source=../lib/system.sh
+source "${LIB_DIR}/system.sh"
+# shellcheck source=../lib/chroot.sh
+source "${LIB_DIR}/chroot.sh"
+# shellcheck source=../lib/firmware.sh
+source "${LIB_DIR}/firmware.sh"
+# shellcheck source=../lib/kernel.sh
+source "${LIB_DIR}/kernel.sh"
+# shellcheck source=../lib/bootloader.sh
+source "${LIB_DIR}/bootloader.sh"
+# shellcheck source=../lib/verify.sh
+source "${LIB_DIR}/verify.sh"
 
-from t2_kali.cli import main
+usage_main() {
+    cat <<EOF
+Usage: t2-kali [--version] [--help] <command> [options]
 
-if __name__ == "__main__":
-    raise SystemExit(main())
+Patch, inspect, and verify an installed Kali Linux USB root partition
+for Apple T2 Macs.
+
+Commands:
+  inspect   Read-only inspection of a Kali USB partition or mounted root directory.
+  patch     Patch an installed Kali Linux ext4 partition in-place for Apple T2 Macs.
+  verify    Run offline pre-boot verification checks on a patched Kali partition or root directory.
+
+Run 't2-kali <command> --help' for command-specific options.
+EOF
+}
+
+usage_inspect() {
+    cat <<EOF
+Usage: t2-kali inspect <target> [--mount-point PATH]
+
+Read-only inspection of a Kali USB partition (e.g. /dev/sda1) or mounted root directory.
+
+Options:
+  --mount-point PATH   Temporary mount point when mounting a block device (default: ${DEFAULT_MOUNT_POINT})
+  -h, --help           Show this help message
+EOF
+}
+
+usage_patch() {
+    cat <<EOF
+Usage: t2-kali patch <partition> [options]
+
+Patch an installed Kali Linux ext4 partition in-place for Apple T2 Macs.
+
+Options:
+  --codename NAME          T2 APT repository release codename (default: ${DEFAULT_T2_CODENAME})
+  --mount-point PATH       Chroot mount point (default: ${DEFAULT_MOUNT_POINT})
+  --firmware-source PATH   Directory or .tar archive with Apple Broadcom firmware (default: ${DEFAULT_HOST_BRCM_DIR})
+  --host-key PATH          Local T2 APT GPG keyring to reuse if present (default: ${DEFAULT_HOST_T2_KEY})
+  --boot-params PARAMS...  Kernel boot parameters for GRUB and rEFInd (default: ${DEFAULT_BOOT_PARAMS[*]})
+  --skip-gpu-firmware      Skip installing firmware-amd-graphics and firmware-intel-graphics
+  --skip-t2-helpers        Skip installing apple-t2-audio-config and t2-ncm
+  --dry-run                Print planned actions without modifying the target partition
+  -h, --help               Show this help message
+EOF
+}
+
+usage_verify() {
+    cat <<EOF
+Usage: t2-kali verify <target> [options]
+
+Run offline pre-boot verification checks on a patched Kali partition or root directory.
+
+Options:
+  --mount-point PATH       Temporary mount point when mounting a block device (default: ${DEFAULT_MOUNT_POINT})
+  --boot-params PARAMS...  Expected kernel boot parameters (default: ${DEFAULT_BOOT_PARAMS[*]})
+  -h, --help               Show this help message
+EOF
+}
+
+_inspect_root() {
+    local root="$1"
+    local header="$2"
+
+    local pretty_name kver apple_fw kernels=""
+    pretty_name="$(read_os_release_field "${root}" "PRETTY_NAME")"
+    kver="$(find_latest_t2_kernel "${root}")"
+    if [[ -d "${root}/boot" ]]; then
+        kernels="$(find "${root}/boot" -maxdepth 1 -name 'vmlinuz-*' -printf '%f\n' | sort | paste -sd ', ' - || true)"
+    fi
+    apple_fw="$(count_apple_firmware "${root}")"
+
+    local grub_status="missing" refind_status="missing"
+    [[ -f "${root}/etc/default/grub" ]] && grub_status="present"
+    [[ -f "${root}/boot/refind_linux.conf" ]] && refind_status="present"
+
+    printf '%s\n' "${header}"
+    printf '  OS:               %s\n' "${pretty_name:-unknown}"
+    printf '  Installed kernels:%s\n' "${kernels:+ ${kernels}}${kernels:- none}"
+    printf '  Latest T2 kernel: %s\n' "${kver:-none}"
+    printf '  Apple brcm fw:    %s files\n' "${apple_fw}"
+    printf '  GRUB config:      %s\n' "${grub_status}"
+    printf '  rEFInd config:    %s\n' "${refind_status}"
+}
+
+cmd_inspect() {
+    local target=""
+    local mount_point="${DEFAULT_MOUNT_POINT}"
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage_inspect
+                return 0
+                ;;
+            --mount-point)
+                [[ $# -ge 2 ]] || die "--mount-point requires a value"
+                mount_point="$2"
+                shift 2
+                ;;
+            -*)
+                die "Unknown option for inspect: $1"
+                ;;
+            *)
+                [[ -z "${target}" ]] || die "Unexpected positional argument: $1"
+                target="$1"
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "${target}" ]] || die "inspect requires a <target> partition or directory."
+
+    if [[ -d "${target}" ]]; then
+        _inspect_root "${target}" "Target directory: ${target}"
+        return 0
+    fi
+
+    DRY_RUN=0
+    inspect_partition "${target}"
+    if [[ -z "${PART_MOUNTPOINT}" ]]; then
+        require_root
+    fi
+
+    chroot_open "${PART_DEVICE}" "${mount_point}" 1 0
+    _inspect_root "${CHROOT_MOUNT_POINT}" "Partition: ${PART_DEVICE} (fstype=${PART_FSTYPE}, UUID=${PART_UUID})"
+    chroot_close
+}
+
+cmd_verify() {
+    local target=""
+    local mount_point="${DEFAULT_MOUNT_POINT}"
+    local boot_params=("${DEFAULT_BOOT_PARAMS[@]}")
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage_verify
+                return 0
+                ;;
+            --mount-point)
+                [[ $# -ge 2 ]] || die "--mount-point requires a value"
+                mount_point="$2"
+                shift 2
+                ;;
+            --boot-params)
+                shift
+                boot_params=()
+                while [[ $# -gt 0 && "$1" != -* ]]; do
+                    local word
+                    for word in $1; do
+                        boot_params+=("${word}")
+                    done
+                    shift
+                done
+                [[ "${#boot_params[@]}" -gt 0 ]] || die "--boot-params requires at least one parameter"
+                ;;
+            -*)
+                die "Unknown option for verify: $1"
+                ;;
+            *)
+                [[ -z "${target}" ]] || die "Unexpected positional argument: $1"
+                target="$1"
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "${target}" ]] || die "verify requires a <target> partition or directory."
+
+    DRY_RUN=0
+    local rc=0
+    if [[ -d "${target}" ]]; then
+        verify_target_root "${target}" "${boot_params[@]}" || rc=$?
+        format_verification_report
+        return "${rc}"
+    fi
+
+    inspect_partition "${target}"
+    if [[ -z "${PART_MOUNTPOINT}" ]]; then
+        require_root
+    fi
+
+    chroot_open "${PART_DEVICE}" "${mount_point}" 1 0
+    verify_target_root "${CHROOT_MOUNT_POINT}" "${boot_params[@]}" || rc=$?
+    format_verification_report
+    chroot_close
+    return "${rc}"
+}
+
+cmd_patch() {
+    local partition=""
+    local codename="${DEFAULT_T2_CODENAME}"
+    local mount_point="${DEFAULT_MOUNT_POINT}"
+    local firmware_source="${DEFAULT_HOST_BRCM_DIR}"
+    local host_key="${DEFAULT_HOST_T2_KEY}"
+    local boot_params=("${DEFAULT_BOOT_PARAMS[@]}")
+    local install_gpu_fw=1
+    local install_t2_helpers=1
+    DRY_RUN=0
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage_patch
+                return 0
+                ;;
+            --codename)
+                [[ $# -ge 2 ]] || die "--codename requires a value"
+                codename="$2"
+                shift 2
+                ;;
+            --mount-point)
+                [[ $# -ge 2 ]] || die "--mount-point requires a value"
+                mount_point="$2"
+                shift 2
+                ;;
+            --firmware-source)
+                [[ $# -ge 2 ]] || die "--firmware-source requires a value"
+                firmware_source="$2"
+                shift 2
+                ;;
+            --host-key)
+                [[ $# -ge 2 ]] || die "--host-key requires a value"
+                host_key="$2"
+                shift 2
+                ;;
+            --boot-params)
+                shift
+                boot_params=()
+                while [[ $# -gt 0 && "$1" != -* ]]; do
+                    local word
+                    for word in $1; do
+                        boot_params+=("${word}")
+                    done
+                    shift
+                done
+                [[ "${#boot_params[@]}" -gt 0 ]] || die "--boot-params requires at least one parameter"
+                ;;
+            --skip-gpu-firmware)
+                install_gpu_fw=0
+                shift
+                ;;
+            --skip-t2-helpers)
+                install_t2_helpers=0
+                shift
+                ;;
+            --dry-run)
+                DRY_RUN=1
+                shift
+                ;;
+            -*)
+                die "Unknown option for patch: $1"
+                ;;
+            *)
+                [[ -z "${partition}" ]] || die "Unexpected positional argument: $1"
+                partition="$1"
+                shift
+                ;;
+        esac
+    done
+
+    [[ -n "${partition}" ]] || die "patch requires a <partition> (e.g. /dev/sda1)."
+
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+        require_root
+    fi
+
+    inspect_partition "${partition}"
+    if [[ "${PART_FSTYPE}" != "ext4" ]]; then
+        die "Expected ext4 filesystem on ${PART_DEVICE}, found '${PART_FSTYPE:-unknown}'."
+    fi
+    if [[ -z "${PART_UUID}" ]]; then
+        die "Could not read UUID for ${PART_DEVICE}."
+    fi
+
+    printf '[1/7] Mounting %s (UUID=%s) at %s...\n' "${PART_DEVICE}" "${PART_UUID}" "${mount_point}"
+    chroot_open "${PART_DEVICE}" "${mount_point}" 0 1
+    local root="${CHROOT_MOUNT_POINT}"
+
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+        local pretty_name
+        pretty_name="$(read_os_release_field "${root}" "PRETTY_NAME")"
+        printf '      Detected: %s\n' "${pretty_name:-Kali Linux}"
+    fi
+
+    printf '[2/7] Syncing Broadcom Wi-Fi/BT firmware from %s...\n' "${firmware_source}"
+    if [[ -e "${firmware_source}" ]]; then
+        sync_broadcom_firmware "${firmware_source}" "${root}"
+        if [[ "${DRY_RUN}" -eq 0 ]]; then
+            printf '      Copied %d new files (%d Apple firmware files total)\n' "${FW_COPIED}" "${FW_APPLE_TOTAL}"
+        fi
+    else
+        printf '      Warning: %s not found; skipping firmware sync.\n' "${firmware_source}"
+    fi
+
+    printf '[3/7] Configuring T2 APT repository (%s)...\n' "${codename}"
+    configure_t2_apt_repo "${root}" "${codename}" "${host_key}"
+
+    printf '[4/7] Installing linux-t2 kernel, GPU firmware, and T2 helpers in chroot...\n'
+    install_t2_packages "${root}" "${install_gpu_fw}" "${install_t2_helpers}"
+    if [[ "${#SKIPPED_PACKAGES[@]}" -gt 0 ]]; then
+        local skipped_joined
+        skipped_joined="$(IFS=', '; printf '%s' "${SKIPPED_PACKAGES[*]}")"
+        printf '      Note: optional packages skipped or deferred to first boot: %s\n' "${skipped_joined}"
+    fi
+
+    printf '[5/7] Configuring T2 early-boot modules and rebuilding initramfs...\n'
+    configure_t2_modules_and_initramfs "${root}"
+    local mods_joined
+    mods_joined="$(IFS=', '; printf '%s' "${BCE_INITRD_MODS[*]}")"
+    printf '      Kernel: %s | modules-load: %s | initramfs: %s\n' "${DETECTED_T2_KERNEL}" "${BCE_LOAD_MOD}" "${mods_joined}"
+
+    printf '[6/7] Updating GRUB and writing /boot/refind_linux.conf...\n'
+    if ! configure_bootloaders "${root}" "${PART_UUID}" "${boot_params[@]}"; then
+        printf '      Warning: update-grub returned non-zero (rEFInd config was still written).\n'
+    fi
+
+    printf '[7/7] Running pre-boot verification...\n'
+    if [[ "${DRY_RUN}" -eq 0 ]]; then
+        verify_target_root "${root}" "${boot_params[@]}" || true
+        format_verification_report
+    fi
+
+    chroot_close
+    printf 'Done. %s is patched and cleanly unmounted.\n' "${PART_DEVICE}"
+}
+
+main() {
+    if [[ $# -eq 0 ]]; then
+        usage_main
+        return 1
+    fi
+
+    case "$1" in
+        -h|--help)
+            usage_main
+            return 0
+            ;;
+        -v|--version)
+            printf 't2-kali %s\n' "${T2_KALI_VERSION}"
+            return 0
+            ;;
+        inspect)
+            shift
+            cmd_inspect "$@"
+            ;;
+        patch)
+            shift
+            cmd_patch "$@"
+            ;;
+        verify)
+            shift
+            cmd_verify "$@"
+            ;;
+        *)
+            die "Unknown command: $1 (run 't2-kali --help' for usage)"
+            ;;
+    esac
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+    main "$@"
+fi

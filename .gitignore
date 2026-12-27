@@ -1,14 +1,3 @@
-__pycache__/
-*.py[cod]
-*$py.class
-*.egg-info/
-.eggs/
-build/
-dist/
-.pytest_cache/
-.mypy_cache/
-.venv/
-venv/
 *.iso
 *.tar
 *.tar.gz
