@@ -1,0 +1,3 @@
+* linguist-detectable=false
+*.sh linguist-detectable=true
+bin/t2-kali linguist-detectable=true
