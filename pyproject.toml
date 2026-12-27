@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "t2-kali-linux"
+version = "0.1.0"
+description = "In-place Apple T2 hardware patcher and verifier for Kali Linux USB installations."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10"
+authors = [
+    { name = "Frankline Misango Oyolo" },
+]
+keywords = ["apple-t2", "kali-linux", "linux-t2", "refind", "macbook"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: System Administrators",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Topic :: System :: Operating System Kernels :: Linux",
+]
+
+[project.scripts]
+t2-kali = "t2_kali.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
